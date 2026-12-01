@@ -331,6 +331,22 @@ var PRODUCTS = [
 ];
 var STATUS_NAMES = ["قيد التجهيز","خرج للتوصيل","تم التوصيل"];
 var MIN_ORDER = 500;
+/* ===== الربط بنظام حظر التجار المركزي (merchant-ban-system) =====
+   النظام المركزي: https://merchant-ban-system.vercel.app — وهو مصدر الحقيقة
+   الوحيد لحالة التاجر (pending / active / rejected / suspended / banned).
+   اسم التطبيق المسجل هناك: mahal-jumla (يظهر في لوحة تحكم الإدارة).
+   العقد (من دليل المشروع، قسم 5):
+   - تسجيل التاجر: السيرفر بينادي POST /api/v1/service/merchants/claim
+     بالهيدر x-service-key، والجسم {inviteCode,name,businessName,email,phone,app}.
+   - قراءة الحالة: GET /api/v1/service/merchants/status?email= (كاش ٦٠ ثانية).
+   مفتاح الخدمة MERCHANT_SERVICE_KEY سري وموجود على السيرفر بس، وممنوع
+   يتحط في صفحة المتصفح. عشان كده الصفحة دي بتكلم وسيط السيرفر بتاع
+   تطبيق محل جملة نفسه على Vercel (/api/merchant/*)، والوسيط هو اللي
+   بيكلم النظام المركزي بالمفتاح. */
+var MERCHANT_SYSTEM_URL = "https://merchant-ban-system.vercel.app";
+var MERCHANT_APP_ID = "mahal-jumla";
+var MERCHANT_CLAIM_URL = "/api/merchant/claim";
+var MERCHANT_STATUS_URL = "/api/merchant/status";
 </script>
 <script>
 "use strict";
@@ -350,7 +366,8 @@ function defaultState(){
     cart:[], orders:[], pointsUsed:false,
     activeCat:"all", query:"", detailId:null, detailUnit:"piece", detailQty:1,
     trackId:null, method:"delivery",
-    traderStatus:"pending", myProducts:[], editId:null
+    traderStatus:"pending", myProducts:[], editId:null,
+    merchantId:null, merchantBanReason:"", merchantSyncedAt:0, merchantSyncState:"local"
   };
 }
 function save(){
@@ -422,6 +439,58 @@ function toast(msg){
   var t=document.getElementById("toast"); t.textContent=msg; t.classList.add("on");
   clearTimeout(t._h); t._h=setTimeout(function(){ t.classList.remove("on"); },2400);
 }
+/* ================= نظام حظر التجار: claim + status =================
+   الصفحة بتكلم وسيط سيرفر محل جملة (/api/merchant/*) — والوسيط بيكلم
+   merchant-ban-system بالمفتاح السري. لو الوسيط مش متاح (معاينة ثابتة
+   من غير سيرفر) الدوال دي بترجع وضع "offline" والتطبيق بيكمل بآخر حالة
+   محفوظة، من غير ما يعطّل التسجيل أو التصفح. */
+function fetchWithTimeout(url, opts, ms){
+  opts = opts || {}; ms = ms || 5000;
+  if(typeof AbortController === "undefined") return fetch(url, opts);
+  var ctrl = new AbortController(); opts.signal = ctrl.signal;
+  var t = setTimeout(function(){ ctrl.abort(); }, ms);
+  return fetch(url, opts).then(function(r){ clearTimeout(t); return r; }, function(e){ clearTimeout(t); throw e; });
+}
+function isJsonRes(res){ var ct = ""; try{ ct = res.headers.get("content-type") || ""; }catch(e){} return ct.indexOf("json") >= 0; }
+function claimMerchant(payload){
+  return fetchWithTimeout(MERCHANT_CLAIM_URL, {method:"POST", headers:{"content-type":"application/json"}, body:JSON.stringify(payload)})
+    .then(function(res){
+      if(!isJsonRes(res)) return {mode:"offline"};
+      return res.json().catch(function(){ return null; }).then(function(body){
+        if(!body) return {mode:"offline"};
+        var data = body.data ? body.data : body;
+        if(res.ok) return {mode:"server", merchantId:data.merchantId || null, status:data.status || "pending"};
+        if(res.status>=400 && res.status<500 && body.error) return {mode:"rejected", error:body.error};
+        return {mode:"offline"};
+      });
+    })
+    .catch(function(){ return {mode:"offline"}; });
+}
+function syncMerchantStatus(force){
+  if(!state.user || state.user.role!=="trader" || !state.user.email) return Promise.resolve({mode:"skip"});
+  if(!force && state.merchantSyncedAt && (Date.now()-state.merchantSyncedAt) < 60000) return Promise.resolve({mode:"cached"});
+  var url = MERCHANT_STATUS_URL + "?email=" + encodeURIComponent(state.user.email.trim().toLowerCase());
+  return fetchWithTimeout(url, {method:"GET"})
+    .then(function(res){
+      if(!isJsonRes(res)) return {mode:"offline"};
+      return res.json().catch(function(){ return null; }).then(function(body){
+        if(res.status===404){ state.merchantSyncedAt = Date.now(); state.merchantSyncState = "synced"; save(); return {mode:"notfound"}; }
+        if(!body || !res.ok) return {mode:"offline"};
+        var data = body.data ? body.data : body;
+        var st = data.status;
+        if(["pending","active","rejected","suspended","banned"].indexOf(st) < 0) return {mode:"offline"};
+        state.traderStatus = st;
+        state.merchantBanReason = data.banReason || "";
+        if(data.merchantId) state.merchantId = data.merchantId;
+        state.merchantSyncedAt = Date.now();
+        state.merchantSyncState = "synced";
+        if(st!=="active" && state.screen!=="tstatus" && state.screen!=="profile") state.screen = "tstatus";
+        save();
+        return {mode:"synced", status:st};
+      });
+    })
+    .catch(function(){ return {mode:"offline"}; });
+}
 /* ================= التنقل ================= */
 var BUYER_NAV = [
   {id:"home", label:"الرئيسية", icon:'<svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 10.5 12 3l9 7.5"/><path d="M5 9.5V21h14V9.5"/></svg>'},
@@ -454,7 +523,7 @@ function render(){
   nav.classList.toggle("on", !!u);
   document.getElementById("cartBtn").style.display = (u && u.role==="trader") ? "none" : "flex";
   var pc = document.getElementById("pointsChip");
-  if(u && u.role==="trader"){ pc.innerHTML = '<span class="tag '+(state.traderStatus==="active"?"tag-green":"")+'">'+({pending:"قيد المراجعة",active:"تاجر مفعّل",suspended:"موقوف مؤقتًا",banned:"محظور"})[state.traderStatus]+'</span>'; }
+  if(u && u.role==="trader"){ pc.innerHTML = '<span class="tag '+(state.traderStatus==="active"?"tag-green":"")+'">'+({pending:"قيد المراجعة",active:"تاجر مفعّل",rejected:"مرفوض",suspended:"موقوف مؤقتًا",banned:"محظور"})[state.traderStatus]+'</span>'; }
   else if(u){ pc.innerHTML = '<span class="tag tag-green">نقاطي: '+fmt(u.points||0).replace(" ج.م","")+'</span>'; }
   else pc.innerHTML = "";
   var badge = document.getElementById("cartBadge");
@@ -523,10 +592,10 @@ function elAuth(){
   var traderFields = common +
     '<div class="field"><label for="aEmail">البريد الإلكتروني</label><input id="aEmail" type="email" placeholder="name@mail.com" autocomplete="email"></div>' +
     '<div class="field"><label for="aShop">اسم المتجر</label><input id="aShop" type="text" placeholder="مثال: النور للمواد الغذائية"></div>' +
-    '<div class="field"><label for="aCode">كود الدعوة</label><input id="aCode" type="text" placeholder="BW-XXXX" dir="ltr" style="text-align:left"></div>' +
+    '<div class="field"><label for="aCode">كود الدعوة</label><input id="aCode" type="text" placeholder="BW-XXXX-XXXX" dir="ltr" style="text-align:left"></div>' +
     '<div class="field"><label for="aArea">المنطقة</label><select id="aArea">'+areasOpts+'</select></div>' +
     '<div class="field"><label for="aAddr">عنوان المتجر</label><input id="aAddr" type="text" placeholder="الشارع ورقم العمارة وعلامة مميزة"></div>' +
-    '<div class="notice notice-orange" style="margin:0 0 14px">حساب التاجر بيبدأ «قيد المراجعة»، ولوحة التحكم والمنتجات بتتفعّل بعد موافقة الإدارة.</div>';
+    '<div class="notice notice-orange" style="margin:0 0 14px">تسجيل التاجر بيتم عن طريق <strong>نظام حظر التجار</strong> المركزي: كود الدعوة بيتحقق منه هناك، وحسابك بيبدأ «قيد المراجعة»، ولوحة التحكم والمنتجات بتتفعّل بعد موافقة الإدارة من النظام نفسه.</div>';
   var d = section(
     '<div class="auth-wrap">' +
       '<div class="auth-hero">' +
@@ -543,7 +612,7 @@ function elAuth(){
       '<form id="authForm" novalidate>' + (role==="trader" ? traderFields : buyerFields) +
         '<button type="submit" class="btn btn-green btn-block" style="margin-top:6px">'+(role==="trader" ? "تسجيل تاجر" : "تسجيل ودخول على طول")+'</button>' +
       '</form>' +
-      (role==="buyer" ? '<p class="small muted" style="text-align:center;margin-top:14px">الدخول برقم الموبايل مباشرة، من غير أي كود تأكيد.</p><button class="btn btn-ghost btn-block" id="guestBtn">تصفح المنتجات كزائر أولًا</button>' : '<p class="small muted" style="text-align:center;margin-top:14px">كود الدعوة بيوصلك من إدارة محل جملة، وصيغته تبدأ بـ BW-.</p>') +
+      (role==="buyer" ? '<p class="small muted" style="text-align:center;margin-top:14px">الدخول برقم الموبايل مباشرة، من غير أي كود تأكيد.</p><button class="btn btn-ghost btn-block" id="guestBtn">تصفح المنتجات كزائر أولًا</button>' : '<p class="small muted" style="text-align:center;margin-top:14px">كود الدعوة بيتصرف من نظام حظر التجار (merchant-ban-system)، وصيغته تبدأ بـ BW-، وبيتستخدم مرة واحدة بس.</p>') +
     '</div>'
   );
   var roleBtns = d.querySelectorAll("[data-role]");
@@ -566,13 +635,28 @@ function elAuth(){
     if(name.length<3) return fail("من فضلك اكتب الاسم بالكامل.");
     if(!/^01[0-9]{9}$/.test(phone)) return fail("رقم الموبايل لازم يكون ١١ رقمًا ويبدأ بـ 01.");
     if(role==="trader"){
-      if(!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return fail("من فضلك اكتب بريدًا إلكترونيًا صحيحًا — هو مفتاح حساب التاجر.");
+      if(!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return fail("من فضلك اكتب بريدًا إلكترونيًا صحيحًا — هو مفتاح حساب التاجر في نظام حظر التجار.");
       var shop = d.querySelector("#aShop").value.trim();
       var code = d.querySelector("#aCode").value.trim().toUpperCase();
       if(shop.length<3) return fail("من فضلك اكتب اسم المتجر.");
-      if(!/^BW-[A-Z0-9]{3,}$/.test(code)) return fail("صيغة كود الدعوة غير صحيحة — لازم تبدأ بـ BW-.");
-      state.user = {role:"trader", guest:false, name:name, phone:phone, email:email, shopName:shop, inviteCode:code, area:area, address:addr, points:0};
-      state.traderStatus = "pending"; state.myProducts = []; state.screen="tstatus"; save(); render(); toast("اتسجل حساب التاجر — قيد المراجعة");
+      /* صيغة أكواد نظام حظر التجار: حروف وأرقام وشرطة فقط، ٤–٣٢ حرفًا، تبدأ بـ BW- */
+      if(code.indexOf("BW-")!==0 || code.length<4 || code.length>32 || !/^[A-Z0-9-]+$/.test(code)) return fail("صيغة كود الدعوة غير صحيحة — أكواد نظام حظر التجار تبدأ بـ BW-.");
+      var submitBtn = d.querySelector("#authForm button[type='submit']");
+      if(submitBtn){ submitBtn.disabled = true; submitBtn.textContent = "جارٍ التحقق من كود الدعوة في نظام حظر التجار…"; }
+      claimMerchant({inviteCode:code, name:name, businessName:shop, email:email.trim().toLowerCase(), phone:phone, app:MERCHANT_APP_ID}).then(function(res){
+        if(res.mode==="rejected"){
+          if(submitBtn){ submitBtn.disabled = false; submitBtn.textContent = "تسجيل تاجر"; }
+          return fail(res.error || "كود الدعوة غير صحيح أو مستخدم قبل كده.");
+        }
+        state.user = {role:"trader", guest:false, name:name, phone:phone, email:email, shopName:shop, inviteCode:code, area:area, address:addr, points:0};
+        state.merchantId = res.merchantId || null;
+        state.traderStatus = res.status || "pending";
+        state.merchantBanReason = "";
+        state.merchantSyncState = res.mode==="server" ? "synced" : "awaiting-server";
+        state.merchantSyncedAt = res.mode==="server" ? Date.now() : 0;
+        state.myProducts = []; state.screen="tstatus"; save(); render();
+        toast("اتسجل حساب التاجر في نظام حظر التجار — قيد المراجعة");
+      });
       return;
     }
     if(email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return fail("صيغة البريد الإلكتروني غير صحيحة، أو اتركه فارغًا.");
@@ -872,31 +956,56 @@ function elTrack(){
 }
 /* ================= التاجر: حالة الحساب ================= */
 var TRADER_STATUS_META = {
-  pending:{label:"قيد المراجعة", cls:"notice-orange", msg:"حسابك اتسجل وبيراجع دلوقتي. لوحة التحكم وإضافة المنتجات والطلبات مقفولة، ومنتجاتك مش ظاهرة للمشترين لحد الموافقة."},
-  active:{label:"مفعّل", cls:"notice-green", msg:"حسابك مفعّل. لوحة التحكم ومنتجاتك والطلبات الواردة شغالة، ومنتجاتك ظاهرة للمشترين."},
-  suspended:{label:"موقوف مؤقتًا", cls:"notice-orange", msg:"حسابك موقوف مؤقتًا. تقدر تشوف مستحقاتك بس، ومفيش طلبات جديدة، ومنتجاتك مخفية عن المشترين لحد إعادة التفعيل."},
-  banned:{label:"محظور", cls:"notice-red", msg:"حسابك محظور ومخفي تمامًا عن المشترين، ولوحة التحكم مقفولة. تواصل مع الإدارة لو شايف إن ده حصل بالخطأ."}
+  pending:{label:"قيد المراجعة", cls:"notice-orange", msg:"حسابك اتسجل في نظام حظر التجار المركزي وبيراجع دلوقتي من الإدارة هناك. لوحة التحكم وإضافة المنتجات والطلبات مقفولة، ومنتجاتك مش ظاهرة للمشترين لحد الموافقة."},
+  active:{label:"مفعّل", cls:"notice-green", msg:"حسابك مفعّل في نظام حظر التجار. لوحة التحكم ومنتجاتك والطلبات الواردة شغالة، ومنتجاتك ظاهرة للمشترين."},
+  rejected:{label:"مرفوض", cls:"notice-red", msg:"طلب تسجيلك اترفض من إدارة نظام حظر التجار. حسابك مش مفعّل، ولوحة التحكم مقفولة، ومنتجاتك مش ظاهرة للمشترين. تواصل مع الإدارة للاستفسار."},
+  suspended:{label:"موقوف مؤقتًا", cls:"notice-orange", msg:"حسابك موقوف مؤقتًا بقرار من نظام حظر التجار. تقدر تشوف مستحقاتك بس، ومفيش طلبات جديدة، ومنتجاتك مخفية عن المشترين لحد إعادة التفعيل."},
+  banned:{label:"محظور", cls:"notice-red", msg:"حسابك محظور بقرار من نظام حظر التجار ومخفي تمامًا عن المشترين، ولوحة التحكم مقفولة. تواصل مع الإدارة لو شايف إن ده حصل بالخطأ."}
 };
 function elTraderStatus(){
-  var u = state.user; var st = state.traderStatus || "pending"; var meta = TRADER_STATUS_META[st];
+  var u = state.user; var st = state.traderStatus || "pending"; var meta = TRADER_STATUS_META[st] || TRADER_STATUS_META.pending;
   var dues = st==="suspended" || st==="active" ? '<div class="card summary-box"><div class="row"><span>مستحقاتك عند المنصة</span><span class="price">'+fmt(4315)+'</span></div><div class="row"><span>آخر تسوية</span><span>أمس</span></div></div>' : '';
+  var reason = (state.merchantBanReason && (st==="suspended" || st==="banned" || st==="rejected")) ? '<div class="notice notice-red">سبب القرار من إدارة نظام حظر التجار: '+esc(state.merchantBanReason)+'</div>' : '';
+  var syncLabel = state.merchantSyncState==="synced" ? "متزامنة مع نظام حظر التجار" : (state.merchantSyncState==="awaiting-server" ? "بانتظار تأكيد سيرفر الربط" : "آخر حالة محفوظة على الجهاز");
+  var lastSync = state.merchantSyncedAt ? new Date(state.merchantSyncedAt).toLocaleString("ar-EG") : "لسه مفيش مزامنة";
   var d = section(
     '<div class="card status-hero"><div class="big-ic" style="background:var(--orange-soft);color:var(--orange-dark)"><svg width="34" height="34" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 22s8-3.6 8-10V5l-8-3-8 3v7c0 6.4 8 10 8 10z"/><path d="M9 12l2 2 4-4"/></svg></div>' +
     '<h2 style="margin:4px 0">'+esc(u.shopName||"متجري")+'</h2><span class="tag">'+meta.label+'</span>' +
     '<p class="muted">'+esc(u.name)+' · '+esc(u.email)+'<br>كود الدعوة: <strong dir="ltr">'+esc(u.inviteCode||"—")+'</strong> · '+esc(u.area||"")+'</p></div>' +
-    '<div class="notice '+meta.cls+'">'+meta.msg+'</div>' + dues +
+    '<div class="notice '+meta.cls+'">'+meta.msg+'</div>' + reason + dues +
     (st==="active" ? '<button class="btn btn-green btn-block" id="goDash">فتح لوحة التحكم</button>' : '') +
-    '<h2 class="sec">قرارات الإدارة (للتجربة)</h2>' +
-    '<p class="small muted">الأزرار دي محاكاة لقرار الإدارة في سجل التجار المركزي، عشان تشوف أثر كل حالة على حسابك ومنتجاتك.</p>' +
+    '<h2 class="sec">الربط بنظام حظر التجار</h2>' +
+    '<div class="card summary-box" style="margin-top:0">' +
+      '<div class="row"><span>النظام المركزي</span><span dir="ltr" style="font-weight:600">merchant-ban-system</span></div>' +
+      '<div class="row"><span>اسم التطبيق المسجل هناك</span><span dir="ltr" style="font-weight:600">'+MERCHANT_APP_ID+'</span></div>' +
+      '<div class="row"><span>البريد المسجل مركزيًا</span><span>'+esc(u.email)+'</span></div>' +
+      (state.merchantId ? '<div class="row"><span>رقم التاجر في النظام</span><span dir="ltr">'+esc(state.merchantId)+'</span></div>' : '') +
+      '<div class="row"><span>حالة المزامنة</span><span>'+syncLabel+'</span></div>' +
+      '<div class="row"><span>آخر مزامنة</span><span>'+lastSync+'</span></div>' +
+    '</div>' +
+    '<button class="btn btn-green btn-block" id="syncBtn" style="margin-top:12px">تحديث الحالة من نظام حظر التجار</button>' +
+    '<a class="btn btn-ghost btn-block" href="'+MERCHANT_SYSTEM_URL+'/admin" target="_blank" rel="noopener" style="margin-top:10px">فتح لوحة تحكم نظام حظر التجار</a>' +
+    '<p class="small muted">قرارات الموافقة والرفض والإيقاف والحظر بتتم من لوحة تحكم نظام حظر التجار، وحالة حسابك هنا بتتحدث منها. والتاجر غير المفعّل منتجاته مش بتظهر للمشترين أبدًا.</p>' +
+    '<details style="margin-top:14px"><summary style="font-weight:600;cursor:pointer;padding:10px 0">معاينة الحالات من غير سيرفر (للتجربة فقط)</summary>' +
+    '<p class="small muted">الأزرار دي بتغيّر الحالة محليًا عشان تجرب شكل كل حالة لما سيرفر الربط مش متصل. الحالة الحقيقية دايمًا من نظام حظر التجار.</p>' +
     '<div style="display:flex;gap:8px;flex-wrap:wrap">' +
       '<button class="mini-btn" data-admin="active">موافقة / تفعيل</button>' +
       '<button class="mini-btn" data-admin="suspended">إيقاف مؤقت</button>' +
       '<button class="mini-btn danger" data-admin="banned">حظر</button>' +
+      '<button class="mini-btn danger" data-admin="rejected">رفض</button>' +
       '<button class="mini-btn" data-admin="pending">إرجاع للمراجعة</button>' +
-    '</div>' +
-    '<p class="small muted" style="margin-top:16px">حالة الحساب دي محاكاة داخل التطبيق. الربط الفعلي بسجل التجار المركزي بيتم من السيرفر وقت النشر.</p>'
+    '</div></details>'
   );
   var gd = d.querySelector("#goDash"); if(gd) gd.addEventListener("click", function(){ go("tdash"); });
+  d.querySelector("#syncBtn").addEventListener("click", function(){
+    var btn = this; btn.disabled = true; btn.textContent = "جارٍ تحديث الحالة من نظام حظر التجار…";
+    syncMerchantStatus(true).then(function(r){
+      if(r.mode==="synced") toast("اتحدثت حالتك من نظام حظر التجار: "+(TRADER_STATUS_META[state.traderStatus]||{}).label);
+      else if(r.mode==="notfound") toast("البريد ده مش مسجل في نظام حظر التجار");
+      else toast("سيرفر الربط مش متاح دلوقتي — المعروض آخر حالة محفوظة");
+      render();
+    });
+  });
   var btns = d.querySelectorAll("[data-admin]");
   for(var i=0;i<btns.length;i++){ btns[i].addEventListener("click", function(){
     state.traderStatus = this.getAttribute("data-admin");
@@ -996,7 +1105,7 @@ function elProfile(){
   var isTrader = u.role==="trader";
   var areasOpts = AREAS.map(function(a){ return '<option value="'+esc(a)+'"'+(u.area===a?" selected":"")+'>'+esc(a)+'</option>'; }).join("");
   var subLine = isTrader ? esc(u.phone)+' · تاجر · '+esc(u.shopName||"") : esc(u.phone)+' · مشتري';
-  var extraHead = isTrader ? '<br><span class="tag">'+({pending:"قيد المراجعة",active:"مفعّل",suspended:"موقوف مؤقتًا",banned:"محظور"})[state.traderStatus]+'</span> <span class="small muted">كود الدعوة: <span dir="ltr">'+esc(u.inviteCode||"")+'</span></span>' : '<br><span class="tag tag-green">نقاطي: '+fmt(u.points||0).replace(" ج.م","")+' نقطة</span>';
+  var extraHead = isTrader ? '<br><span class="tag">'+({pending:"قيد المراجعة",active:"مفعّل",rejected:"مرفوض",suspended:"موقوف مؤقتًا",banned:"محظور"})[state.traderStatus]+'</span> <span class="small muted">كود الدعوة: <span dir="ltr">'+esc(u.inviteCode||"")+'</span> · مسجل في نظام حظر التجار باسم <span dir="ltr">'+MERCHANT_APP_ID+'</span></span>' : '<br><span class="tag tag-green">نقاطي: '+fmt(u.points||0).replace(" ج.م","")+' نقطة</span>';
   var traderExtra = isTrader ? '<div class="field"><label for="pfShop">اسم المتجر</label><input id="pfShop" type="text" value="'+esc(u.shopName||"")+'"></div>' : '';
   var d = section(
     '<div class="card profile-head"><span class="avatar">'+esc((u.name||"م").charAt(0))+'</span><div><strong style="font-size:19px">'+esc(u.name)+'</strong><br><span class="muted small">'+subLine+'</span>'+extraHead+'</div></div>' +
@@ -1038,6 +1147,10 @@ function elProfile(){
 /* ================= بدء التشغيل ================= */
 load();
 render();
+/* مزامنة حالة التاجر مع نظام حظر التجار عند الفتح (بكاش ٦٠ ثانية) */
+if(state.user && state.user.role==="trader"){
+  syncMerchantStatus(false).then(function(r){ if(r.mode==="synced" || r.mode==="notfound") render(); });
+}
 (function(){
   var splash = document.getElementById("splash");
   var done = false;

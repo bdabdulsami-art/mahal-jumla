@@ -8,3 +8,11 @@
 - الجلسة بتتحفظ بعد التحديث.
 
 افتح `index.html` في المتصفح لتشغيل التطبيق. البيانات تجريبية داخل الصفحة، ومفيش قاعدة بيانات حقيقية لسه.
+
+## الربط بنظام حظر التجار (Merchant Ban System)
+
+التطبيق بيكلم النظام المركزي من خلال وسيط سيرفر في `api/merchant/`:
+- `POST /api/merchant/claim` — تسجيل تاجر جديد بكود دعوة، بيتحول لـ `https://merchant-ban-system.vercel.app/api/v1/service/merchants/claim`
+- `GET /api/merchant/status?email=` — فحص حالة التاجر، بيتحول لـ `.../api/v1/service/merchants/status`
+
+مفتاح الخدمة `MERCHANT_SERVICE_KEY` لازم يتضبط كمتغير بيئة في Vercel (نفس القيمة الموجودة في مشروع merchant-ban-system)، وممنوع يتحط في الكود أو في المتصفح. من غيره الربط الحي مش هيشتغل والتطبيق بيكمل بآخر حالة محفوظة.
